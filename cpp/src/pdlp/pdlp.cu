@@ -3328,6 +3328,15 @@ void pdlp_solver_t<i_t, f_t>::create_spmv_op_plans()
       pdhg_solver_.get_cusparse_view().create_spmv_op_plans(
         settings_.hyper_params.use_reflected_primal_dual);
     }
+    // Runtime SpMV selection (CUOPT_SPMV_SELECT=1) and the mixed-precision default (SpMVOp with
+    // host scalars on the FP32 matrices, CUOPT_SPMV_MIXED_SPMVOP=0 turns it off); both are skipped
+    // for batch mode and for the many small LPs of the MIP heuristics. For mixed precision this
+    // also builds the SpMVOp plans on the FP32 matrices.
+    if (!batch_mode_ && !inside_mip_) {
+      pdhg_solver_.get_cusparse_view().select_spmv_impls(
+        pdhg_solver_.get_cusparse_view().mixed_precision_enabled_,
+        settings_.hyper_params.use_reflected_primal_dual);
+    }
   }
 }
 

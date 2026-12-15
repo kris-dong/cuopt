@@ -9,9 +9,11 @@
 #include <cuopt/mathematical_optimization/pdlp/pdlp_hyper_params.cuh>
 #include <pdlp/pdlp_climber_strategy.hpp>
 #include <pdlp/saddle_point.hpp>
+#include <pdlp/spmv_select.hpp>
 
 #include <mip_heuristics/problem/problem.cuh>
 
+#include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
 
 #include <raft/sparse/detail/cusparse_wrappers.h>
@@ -132,7 +134,8 @@ cusparse_spmvop_descr_uptr make_spmvop_descr(cusparseHandle_t handle,
                                              cusparse_dn_vec_descr_view vecY,
                                              cusparse_dn_vec_descr_view vecZ,
                                              cudaDataType computeType,
-                                             rmm::device_uvector<uint8_t>& buffer);
+                                             rmm::device_uvector<uint8_t>& buffer,
+                                             cusparseSpMVOpAlg_t alg = CUSPARSE_SPMVOP_ALG_DEFAULT);
 
 // `make_spmvop_plan` passes nullptr/0 for ltoIRBuf/ltoIRSize so cuSPARSE JITs
 // internally; cuOpt does not supply user-provided LTO IR.
@@ -284,6 +287,86 @@ class cusparse_view_t {
   void redirect_cusparse_csr_structure_pointers(const mip::problem_t<i_t, f_t>& original_problem);
   // Creates SpMVOp plans. Must be called after scale_problem() so plans use the scaled matrix.
   void create_spmv_op_plans(bool is_reflected);
+
+  // ---------------------------------------------------------------------------------------------
+  // Runtime SpMV selection (experimental, CUOPT_SPMV_SELECT=1) and the mixed-precision default
+  // (CUOPT_SPMV_MIXED_SPMVOP, on by default), see spmv_select.hpp. With both off nothing below is
+  // used and the shipped call path runs unchanged.
+  //
+  // Every call PDLP makes is y = M x with alpha = 1 and beta = 0, M being A or A^T (an explicit CSR
+  // copy of each). The candidates are
+  // clang-format off
+  //   csr_alg2_device   cusparseSpMV CSR_ALG2, device scalars         (shipped for mixed precision)
+  //   csr_alg2_host     cusparseSpMV CSR_ALG2, host scalars, preprocess redone after the CSR re-pointing
+  //   spmvop_device     cusparseSpMVOp, device scalars                (shipped for FP64)
+  //   spmvop_host       cusparseSpMVOp, host scalars                  (mixed-precision default)
+  //   spmvop_alg2_host  cusparseSpMVOp ALG2, host scalars (extra workspace, FP64 only)
+  // clang-format on
+  // Host scalars are baked into the captured CUDA graph; the pointer mode of the shared handle is
+  // switched only around the call.
+  enum class spmv_impl_t : int {
+    csr_alg2_device,
+    csr_alg2_host,
+    spmvop_device,
+    spmvop_host,
+    spmvop_alg2_host
+  };
+  static const char* spmv_impl_name(spmv_impl_t impl);
+
+  struct spmv_side_t {
+    spmv_impl_t impl{spmv_impl_t::spmvop_device};
+    bool selected{
+      false};  // the selector made a decision for this side: dispatch through run_At_y / run_A_x
+    bool mixed{false};  // the side multiplies the FP32 copy of the matrix (mixed precision)
+    double us{0.0};     // time per call of the chosen candidate (selection timing)
+    double us_shipped{0.0};
+#if CUOPT_CUSPARSE_VER_12_8_UP
+    // SpMVOp objects the shipped path does not have: ALG2 plan (FP64) or default-algorithm plan on
+    // the FP32 matrix (mixed precision). Declared buffer, descriptor, plan so that the plan is
+    // destroyed first and the buffer last.
+    std::unique_ptr<rmm::device_uvector<uint8_t>>
+      buffer_alt;  // created with the real stream when needed
+    cusparse_spmvop_descr_uptr descr_alt;
+    cusparse_spmvop_plan_uptr plan_alt;
+#endif
+  };
+  spmv_side_t sel_At_;  // A^T * y (dual -> primal gradient side)
+  spmv_side_t sel_A_;   // A * x   (reflected primal -> dual gradient side)
+  double host_one_{1.0};
+  double host_zero_{0.0};
+  std::unique_ptr<rmm::device_scalar<double>> sel_alpha_dev_;  // scalars of the timing calls
+  std::unique_ptr<rmm::device_scalar<double>> sel_beta_dev_;   // (device-mode candidates)
+
+  // True when the selector has decided for the side, which then must be called through run_At_y /
+  // run_A_x.
+  bool spmv_side_selected_At() const { return sel_At_.selected; }
+  bool spmv_side_selected_A() const { return sel_A_.selected; }
+
+  // y = A^T x or y = A x through the chosen candidate; vectors and device scalars are the ones PDLP
+  // uses.
+  void run_At_y(const f_t* alpha_dev, const f_t* beta_dev, cudaStream_t stream);
+  void run_A_x(const f_t* alpha_dev, const f_t* beta_dev, cudaStream_t stream);
+
+  // Times the candidates of both sides (mixed = FP32 matrix copies) and records the winners. With
+  // the selection off and mixed precision on, it applies the fixed rule instead: SpMVOp with host
+  // scalars on the FP32 matrix if its result equals the CSR_ALG2 call's. Must be called after
+  // redirect_cusparse_csr_structure_pointers() and, for the FP64 path, after
+  // create_spmv_op_plans().
+  void select_spmv_impls(bool mixed, bool is_reflected);
+
+ private:
+  // One call y = M x of the given kind. at_side selects A^T (true) or A (false).
+  void spmv_call_(spmv_impl_t impl,
+                  bool mixed,
+                  bool at_side,
+                  cusparse_dn_vec_descr_view x,
+                  cusparse_dn_vec_descr_view y,
+                  const f_t* alpha_dev,
+                  const f_t* beta_dev,
+                  cudaStream_t stream);
+  // Preprocess of the CSR_ALG2 descriptors on the final (re-pointed) arrays; see redirect_...()
+  // (CUOPT_SPMV_REDO_PREPROCESS, on by default)
+  void preprocess_csr_alg2_after_redirect_();
 };
 
 // Mixed precision SpMV: FP32 matrix with FP64 vectors and FP64 compute type

@@ -537,7 +537,12 @@ void pdhg_solver_t<i_t, f_t>::compute_At_y()
 
   if (!batch_mode_) {
     if constexpr (std::is_same_v<f_t, double>) {
-      if (cusparse_view_.mixed_precision_enabled_) {
+      if (cusparse_view_.spmv_side_selected_At()) {
+        // runtime SpMV selection (CUOPT_SPMV_SELECT=1): the call the selector chose for this side
+        cusparse_view_.run_At_y(reusable_device_scalar_value_1_.data(),
+                                reusable_device_scalar_value_0_.data(),
+                                stream_view_.get());
+      } else if (cusparse_view_.mixed_precision_enabled_) {
         mixed_precision_spmv(handle_ptr_->get_cusparse_handle(),
                              CUSPARSE_OPERATION_NON_TRANSPOSE,
                              reusable_device_scalar_value_1_.data(),
@@ -600,7 +605,12 @@ void pdhg_solver_t<i_t, f_t>::compute_A_x()
 
   if (!batch_mode_) {
     if constexpr (std::is_same_v<f_t, double>) {
-      if (cusparse_view_.mixed_precision_enabled_) {
+      if (cusparse_view_.spmv_side_selected_A()) {
+        // runtime SpMV selection (CUOPT_SPMV_SELECT=1): the call the selector chose for this side
+        cusparse_view_.run_A_x(reusable_device_scalar_value_1_.data(),
+                               reusable_device_scalar_value_0_.data(),
+                               stream_view_.get());
+      } else if (cusparse_view_.mixed_precision_enabled_) {
         mixed_precision_spmv(handle_ptr_->get_cusparse_handle(),
                              CUSPARSE_OPERATION_NON_TRANSPOSE,
                              reusable_device_scalar_value_1_.data(),
