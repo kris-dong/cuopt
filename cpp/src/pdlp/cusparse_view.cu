@@ -179,6 +179,8 @@ using cusparseSpMVOp_createDescr_sig  = cusparse_sig<cusparseHandle_t,
                                                      void*>;
 using cusparseSpMVOp_createPlan_sig =
   cusparse_sig<cusparseHandle_t, cusparseSpMVOpDescr_t, cusparseSpMVOpPlan_t*, char*, size_t>;
+using cusparseSpMVOp_setGlobalUserData_sig =
+  cusparse_sig<cusparseHandle_t, cusparseSpMVOpPlan_t, const char*, void*, size_t>;
 using cusparseSpMVOp_sig = cusparse_sig<cusparseHandle_t,
                                         cusparseSpMVOpPlan_t,
                                         const void*,
@@ -258,6 +260,57 @@ cusparse_spmvop_plan_uptr make_spmvop_plan(cusparseHandle_t handle, cusparseSpMV
   // cuOpt does not supply user-provided LTO IR; pass nullptr/0 so cuSPARSE JITs internally.
   RAFT_CUSPARSE_TRY((*fn)(handle, descr, &plan, /*ltoIRBuf=*/nullptr, /*ltoIRSize=*/0));
   return cusparse_spmvop_plan_uptr{plan};
+}
+
+cusparse_spmvop_plan_uptr make_spmvop_plan_with_epilogue(cusparseHandle_t handle,
+                                                         cusparseSpMVOpDescr_t descr,
+                                                         const char* lto_ir,
+                                                         size_t lto_ir_size)
+{
+  static const auto fn =
+    dynamic_load_runtime::function<cusparseSpMVOp_createPlan_sig>("cusparseSpMVOp_createPlan");
+  if (!fn.has_value()) { EXE_CUOPT_FAIL("Unable to resolve cusparseSpMVOp_createPlan at runtime"); }
+  cusparseSpMVOpPlan_t plan{nullptr};
+  RAFT_CUSPARSE_TRY((*fn)(handle, descr, &plan, const_cast<char*>(lto_ir), lto_ir_size));
+  return cusparse_spmvop_plan_uptr{plan};
+}
+
+void create_spmvop_epilogue_plan(spmvop_epilogue_plan_t& out,
+                                 cusparseHandle_t handle,
+                                 cuda::stream_ref stream,
+                                 cusparse_sp_mat_descr_view matA,
+                                 cusparse_dn_vec_descr_view vecX,
+                                 cusparse_dn_vec_descr_view vecZ,
+                                 cusparseSpMVOpAlg_t alg,
+                                 const char* lto_ir,
+                                 size_t lto_ir_size)
+{
+  RAFT_CUSPARSE_TRY(cusparseSetStream(handle, stream.get()));
+  size_t buffer_size = 0;
+  RAFT_CUSPARSE_TRY(cusparse_spmvop_buffer_size(handle,
+                                                CUSPARSE_OPERATION_NON_TRANSPOSE,
+                                                matA,
+                                                vecX,
+                                                vecZ,
+                                                vecZ,
+                                                CUDA_R_64F,
+                                                &buffer_size,
+                                                alg));
+  out.buffer.resize(buffer_size, stream);
+  out.descr = make_spmvop_descr(
+    handle, CUSPARSE_OPERATION_NON_TRANSPOSE, matA, vecX, vecZ, vecZ, CUDA_R_64F, out.buffer, alg);
+  out.plan = make_spmvop_plan_with_epilogue(handle, out.descr.get(), lto_ir, lto_ir_size);
+}
+
+void cusparse_spmvop_set_global_user_data(
+  cusparseHandle_t handle, cusparseSpMVOpPlan_t plan, const char* name, void* data, size_t size)
+{
+  static const auto fn = dynamic_load_runtime::function<cusparseSpMVOp_setGlobalUserData_sig>(
+    "cusparseSpMVOp_setGlobalUserData");
+  if (!fn.has_value()) {
+    EXE_CUOPT_FAIL("Unable to resolve cusparseSpMVOp_setGlobalUserData at runtime");
+  }
+  RAFT_CUSPARSE_TRY((*fn)(handle, plan, name, data, size));
 }
 
 void cusparse_spmvop_run(cusparseHandle_t handle,
